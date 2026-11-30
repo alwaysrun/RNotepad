@@ -2243,12 +2243,32 @@ impl App {
         self.update_status();
     }
 
-    /// Restores a minimized window and brings it to the foreground.
-    fn bring_to_front(&self) {
-        unsafe {
-            if IsIconic(self.hwnd).as_bool() {
+    /// Restores a minimized window, lays the panes out again and brings it to
+    /// the foreground.
+    ///
+    /// The hand-off runs while the app is borrowed, so the `WM_SIZE` sent by
+    /// `SW_RESTORE` is dropped by the re-entrancy guard.  Without an explicit
+    /// layout the panes would keep the zero size they had while minimized,
+    /// leaving the restored frame blank until the next resize.  The child
+    /// views repaint through their own window procedures, whereas the frame's
+    /// own `WM_PAINT` is dropped by the same guard and runs after returning.
+    fn bring_to_front(&mut self) {
+        let minimized = unsafe { IsIconic(self.hwnd) }.as_bool();
+        if minimized {
+            unsafe {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
             }
+            self.layout();
+            unsafe {
+                let _ = RedrawWindow(
+                    Some(self.hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME | RDW_ERASE | RDW_UPDATENOW,
+                );
+            }
+        }
+        unsafe {
             let _ = SetForegroundWindow(self.hwnd);
         }
         self.focus_search_or_view();
@@ -6807,6 +6827,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lpar
                 unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
             }
         }
+        WM_SETFOCUS => {
+            // The frame is activated (taskbar click, Alt+Tab, dialog closed)
+            // with the frame itself owning focus.  Hand it to the find bar
+            // when it is open, otherwise to the editor so select-all, copy and
+            // paste target the document without an extra click.
+            with_app(hwnd, |app| app.focus_search_or_view());
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let handled = with_app_result(hwnd, |app| {
                 app.begin_split_drag(lparam_x(lparam), lparam_y(lparam))
@@ -6860,9 +6888,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lpar
             let state = (wparam.0 & 0xFFFF) as u32;
             if state != WA_INACTIVE {
                 // Switching back while the find bar is open keeps typing in
-                // the search pattern.
+                // the search pattern; otherwise the editor takes focus so
+                // keyboard shortcuts act on the document.
                 with_app(hwnd, |app| {
-                    app.focus_search_input();
+                    app.focus_search_or_view();
                 });
             }
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
