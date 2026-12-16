@@ -97,7 +97,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_STYLE, WH_CBT, WINDOWPLACEMENT,
     WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
     WM_COPY, WM_COPYDATA, WM_CREATE, WM_CUT, WM_DESTROY,
-    WM_DROPFILES, WM_GETFONT, WM_KEYDOWN,
+    WM_DROPFILES, WM_GETFONT, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
     WM_NCDESTROY, WM_NOTIFY, WM_NULL, WM_PAINT, WM_PASTE, WM_SETCURSOR, WM_SETFOCUS, WM_SETTEXT,
     WM_SIZE,
@@ -3396,8 +3396,17 @@ impl App {
     fn focus_search_input(&self) -> bool {
         match self.find.as_ref() {
             Some(bar) if bar.visible => {
-                // The pattern combo forwards focus to its embedded edit child.
+                let focused = unsafe { GetFocus() };
+                if focused == bar.input || focused == bar.edit {
+                    return true;
+                }
+                // Handing focus to the combo makes it reset the edit selection
+                // to the start, so the caret is saved here and restored once
+                // focus arrived.  Every search runs through this path, which
+                // would otherwise drag the caret back on each Next / Previous.
+                let caret = edit_selection(bar.input);
                 let _ = unsafe { SetFocus(Some(bar.edit)) };
+                set_edit_selection(bar.input, caret);
                 true
             }
             _ => false,
@@ -6067,9 +6076,12 @@ fn show_bar(bar: &FindBar, visible: bool) {
 ///
 /// `CB_RESETCONTENT` also empties the edit field of an editable combo, so the
 /// text currently in the field is saved and restored; a search must never lose
-/// what the user typed unless the user deletes it.
+/// what the user typed unless the user deletes it.  The caret and selection are
+/// carried over for the same reason: rebuilding the list happens while a search
+/// runs, and repositioning the caret there would move it on every new pattern.
 fn fill_history_combo(combo: HWND, input: HWND, patterns: &[String]) {
     let current = read_edit(combo).unwrap_or_default();
+    let selection = edit_selection(input);
     unsafe {
         let _ = SendMessageW(combo, CB_RESETCONTENT, None, None);
         for pattern in patterns.iter().take(SEARCH_HISTORY_LIMIT) {
@@ -6085,14 +6097,35 @@ fn fill_history_combo(combo: HWND, input: HWND, patterns: &[String]) {
             // WM_SETTEXT fills the embedded edit without touching the list.
             let wide = to_wide(&current);
             let _ = SendMessageW(combo, WM_SETTEXT, None, Some(LPARAM(wide.as_ptr() as isize)));
-            // Leave the caret after the restored text, ready for editing.
-            let _ = SendMessageW(
-                input,
-                EM_SETSEL,
-                Some(WPARAM(usize::MAX)),
-                Some(LPARAM(-1)),
-            );
+            set_edit_selection(input, selection);
         }
+    }
+}
+
+/// Reads the caret and selection of an edit control.
+fn edit_selection(hwnd: HWND) -> (usize, usize) {
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    // SAFETY: both out parameters are live stack variables.
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            Some(WPARAM(&mut start as *mut u32 as usize)),
+            Some(LPARAM(&mut end as *mut u32 as isize)),
+        );
+    }
+    (start as usize, end as usize)
+}
+
+/// Applies a caret and selection to an edit control, clamped to its text.
+fn set_edit_selection(hwnd: HWND, selection: (usize, usize)) {
+    let length = usize::try_from(unsafe { GetWindowTextLengthW(hwnd) }).unwrap_or(0);
+    let start = selection.0.min(length);
+    let end = selection.1.min(length);
+    // SAFETY: the edit control is alive and only reads the two positions.
+    unsafe {
+        let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(end as isize)));
     }
 }
 
@@ -6704,17 +6737,28 @@ unsafe extern "system" fn find_edit_proc(
         }
         return LRESULT(0);
     }
-    // A click that brings focus into a field selects the whole text so typing
-    // replaces it; the replacement field selects it on every click because the
-    // replace command leaves the caret there, and clicks inside the pattern
-    // field keep the normal caret placement.
-    if message == WM_LBUTTONDOWN && (replacement_field || unsafe { GetFocus() } != hwnd) {
+    // The first click into either field selects the whole text, so typing
+    // starts a fresh pattern or replacement.  Once the field holds focus, every
+    // later click only moves the caret to the clicked position, which is the
+    // only way to place the caret inside existing text with the mouse.
+    if message == WM_LBUTTONDOWN && unsafe { GetFocus() } != hwnd {
         // SAFETY: `hwnd` is the live edit control being subclassed.
         unsafe {
             let _ = SetFocus(Some(hwnd));
             let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
         return LRESULT(0);
+    }
+    // The combo box resets the edit selection to the start while the control
+    // loses focus, and every find-bar button click takes focus away from the
+    // pattern field.  Saving the caret before the default handling and putting
+    // it back keeps Next / Previous from dragging it to the start each time.
+    if message == WM_KILLFOCUS {
+        let caret = edit_selection(hwnd);
+        // SAFETY: forwarding to the original window procedure.
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        set_edit_selection(hwnd, caret);
+        return result;
     }
     // An edit control selects its whole content when it gains focus, which
     // flashes when a results double-click hands focus back.  Keep the caret
