@@ -148,6 +148,25 @@ pub const ID_FORMAT_XML_MINIFY: u32 = 1605;
 /// Validate an XML configuration file.
 pub const ID_FORMAT_XML_DIAGNOSTIC: u32 = 1606;
 
+/// Encode the buffer as Base64.
+pub const ID_CODEC_BASE64_ENCODE: u32 = 1650;
+/// Decode the buffer from Base64.
+pub const ID_CODEC_BASE64_DECODE: u32 = 1651;
+/// Check that the buffer is complete Base64.
+pub const ID_CODEC_BASE64_VALIDATE: u32 = 1652;
+/// Encode the buffer as URL-safe Base64 without padding.
+pub const ID_CODEC_BASE64_URL_ENCODE: u32 = 1653;
+/// Decode the buffer from URL-safe Base64.
+pub const ID_CODEC_BASE64_URL_DECODE: u32 = 1654;
+/// Check that the buffer is complete URL-safe Base64.
+pub const ID_CODEC_BASE64_URL_VALIDATE: u32 = 1655;
+/// Percent-encode the buffer as UTF-8.
+pub const ID_CODEC_URL_ENCODE: u32 = 1656;
+/// Percent-decode the buffer.
+pub const ID_CODEC_URL_DECODE: u32 = 1657;
+/// Check that every percent escape in the buffer is complete.
+pub const ID_CODEC_URL_VALIDATE: u32 = 1658;
+
 /// Show the about box.
 pub const ID_HELP_ABOUT: u32 = 1701;
 /// Enable or disable file logging.

@@ -3,6 +3,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 pub mod bytes;
+pub mod codec;
 pub mod coord;
 pub mod document;
 pub mod encoding;

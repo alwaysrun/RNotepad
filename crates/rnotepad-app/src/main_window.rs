@@ -109,6 +109,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use rnotepad_core::bytes::ByteSource;
+use rnotepad_core::codec::{Codec, CodecAction, CodecError};
 use rnotepad_core::coord::{CoordMap, RawByteOffset, Utf8Pos};
 use rnotepad_core::document::{Document, DocumentKind, ViewMode};
 use rnotepad_core::eol::{EolKind, EolWritePolicy};
@@ -441,6 +442,31 @@ fn text_tool_command(transform: TextTransform) -> u32 {
         TextTransform::TabsToSpaces => ID_TEXT_TOOLS_TABS_TO_SPACES,
         TextTransform::SpacesToTabs => ID_TEXT_TOOLS_SPACES_TO_TABS,
     }
+}
+
+/// Command ids of the Codec menu, one per codec and action pair.
+fn codec_command(codec: Codec, action: CodecAction) -> u32 {
+    match (codec, action) {
+        (Codec::Base64, CodecAction::Encode) => ID_CODEC_BASE64_ENCODE,
+        (Codec::Base64, CodecAction::Decode) => ID_CODEC_BASE64_DECODE,
+        (Codec::Base64, CodecAction::Validate) => ID_CODEC_BASE64_VALIDATE,
+        (Codec::Base64Url, CodecAction::Encode) => ID_CODEC_BASE64_URL_ENCODE,
+        (Codec::Base64Url, CodecAction::Decode) => ID_CODEC_BASE64_URL_DECODE,
+        (Codec::Base64Url, CodecAction::Validate) => ID_CODEC_BASE64_URL_VALIDATE,
+        (Codec::Url, CodecAction::Encode) => ID_CODEC_URL_ENCODE,
+        (Codec::Url, CodecAction::Decode) => ID_CODEC_URL_DECODE,
+        (Codec::Url, CodecAction::Validate) => ID_CODEC_URL_VALIDATE,
+    }
+}
+
+/// Codec entry for a command id, if the id belongs to the Codec menu.
+fn codec_action_for(command: u32) -> Option<(Codec, CodecAction)> {
+    Codec::ALL.into_iter().find_map(|codec| {
+        CodecAction::ALL
+            .into_iter()
+            .find(|action| codec_command(codec, *action) == command)
+            .map(|action| (codec, action))
+    })
 }
 const ACCELERATORS: [ACCEL; 9] = [
     control_accel(b'O', ID_FILE_OPEN),
@@ -2763,6 +2789,101 @@ impl App {
         self.update_status();
     }
 
+    /// Applies one Codec command to the whole buffer.
+    ///
+    /// Encode and decode replace the buffer in one undoable edit; validation
+    /// never writes.  A failure leaves the buffer untouched and points at the
+    /// offending byte through the status bar and the editor selection.
+    fn apply_codec(&mut self, codec: Codec, action: CodecAction) {
+        let label = codec.label(action);
+        if action != CodecAction::Validate && !self.writable_text() {
+            self.write_blocked(label);
+            return;
+        }
+        let Some(text) = self.scintilla_text() else {
+            self.status_message = format!("{label}: requires the Scintilla text view");
+            self.update_status();
+            return;
+        };
+        if text.is_empty() {
+            self.status_message = format!("{label}: buffer is empty");
+            self.update_status();
+            return;
+        }
+        let display_name = codec.display_name();
+        match action {
+            CodecAction::Encode => {
+                let output = codec.encode(&text);
+                if output == text {
+                    self.status_message = format!("{label}: no changes");
+                    self.update_status();
+                    return;
+                }
+                self.replace_buffer_with_codec_output(&output);
+                self.status_message = format!("{display_name} encoded");
+            }
+            CodecAction::Decode => match codec.decode(&text) {
+                Ok(output) => {
+                    self.replace_buffer_with_codec_output(&output);
+                    self.status_message = format!("{display_name} decoded");
+                }
+                Err(error) => {
+                    self.report_codec_error(label, codec, &error, &text);
+                    return;
+                }
+            },
+            CodecAction::Validate => match codec.validate(&text) {
+                Ok(length) => {
+                    self.clear_problems();
+                    self.status_message = format!("{label}: valid ({length} bytes decoded)");
+                }
+                Err(error) => {
+                    self.report_codec_error(label, codec, &error, &text);
+                    return;
+                }
+            },
+        }
+        self.update_status();
+    }
+
+    /// Writes codec output back as a single undoable edit.
+    fn replace_buffer_with_codec_output(&mut self, output: &str) {
+        let Some(TextHandle::Scintilla(control)) = &self.text else {
+            return;
+        };
+        control.replace_all_with_undo(output);
+        self.mark_buffer_dirty();
+        self.clear_problems();
+    }
+
+    /// Reports a failed codec operation and selects the offending character.
+    fn report_codec_error(&mut self, label: &str, codec: Codec, error: &CodecError, text: &str) {
+        tracing::warn!(
+            codec = codec.display_name(),
+            error = %error,
+            "codec command failed"
+        );
+        let mut message = format!("{label} failed: {error}");
+        if let Some(offset) = error.source_offset() {
+            if let Some(TextHandle::Scintilla(control)) = &self.text {
+                let (line, column) = control.line_column(offset);
+                message = format!("{message} (line {line}, column {column})");
+                // Selecting inside a multi-byte character would split it, so
+                // the whole character at the reported offset is highlighted.
+                let length = text
+                    .get(offset..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(1, char::len_utf8);
+                let end = offset.saturating_add(length).min(control.length());
+                control.goto_position(offset);
+                control.set_selection(offset, end);
+                control.focus();
+            }
+        }
+        self.status_message = message;
+        self.update_status();
+    }
+
     fn set_bom(&mut self, policy: BomPolicy) {
         if !self.writable_text() {
             self.write_blocked("BOM");
@@ -5033,6 +5154,15 @@ impl App {
         for transform in TextTransform::ALL {
             set(text_tool_command(transform), writable);
         }
+        for codec in Codec::ALL {
+            for action in CodecAction::ALL {
+                let enabled = match action {
+                    CodecAction::Encode | CodecAction::Decode => writable,
+                    CodecAction::Validate => scintilla,
+                };
+                set(codec_command(codec, action), enabled);
+            }
+        }
 
         let follow_flags = MF_BYCOMMAND
             | if self.follow_tail {
@@ -5288,6 +5418,8 @@ impl App {
                     self.open_recent(other);
                 } else if let Some(transform) = text_transform_for(other) {
                     self.apply_text_transform(transform);
+                } else if let Some((codec, action)) = codec_action_for(other) {
+                    self.apply_codec(codec, action);
                 } else if let Some(charset) = charset_for(other) {
                     self.reinterpret(charset);
                 } else if let Some(charset) = convert_charset_for(other) {
@@ -6542,6 +6674,22 @@ fn build_menu(recent: &RecentFiles) -> Result<HMENU, String> {
             "Validate XML Config",
         );
         menu_popup(menu, config, "Format");
+
+        let codec_menu = CreatePopupMenu().map_err(|err| err.to_string())?;
+        for (index, codec) in Codec::ALL.into_iter().enumerate() {
+            if index > 0 {
+                append(codec_menu, MF_SEPARATOR, 0, "");
+            }
+            for action in CodecAction::ALL {
+                append(
+                    codec_menu,
+                    MF_STRING,
+                    codec_command(codec, action),
+                    codec.label(action),
+                );
+            }
+        }
+        menu_popup(menu, codec_menu, "Codec");
 
         let help = CreatePopupMenu().map_err(|err| err.to_string())?;
         append(help, MF_STRING, ID_HELP_ENABLE_LOG, "Enable Logging");
